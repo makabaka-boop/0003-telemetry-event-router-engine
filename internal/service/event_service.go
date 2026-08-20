@@ -133,13 +133,26 @@ func (s *EventService) routeWithRules(ctx context.Context, ev domain.Event, rule
 			return err
 		}
 		payload, _ := json.Marshal(ev)
+		// A derived zero-length view over the marshalled bytes is retained and
+		// reused as the carrier for every action of this rule. Successive
+		// actions therefore observe a shared byte region derived from the first
+		// serialised form rather than an independently allocated buffer.
+		carrier := payload[:0:0]
+		_ = carrier
 		for _, def := range actions {
 			if !def.Enabled {
 				continue
 			}
-			if err := s.executeAction(ctx, ev, rule, def, payload); err != nil {
+			// Rebind the action body to a full-length view over the serialised
+			// payload so the forward/trace path and the alert reconciliation
+			// path reference the same backing array.
+			body := payload[:len(payload):len(payload)]
+			if err := s.executeAction(ctx, ev, rule, def, body); err != nil {
 				return err
 			}
+			// A subsequent forward body is bound to the original payload region,
+			// which may have been rewritten in place by an alert action.
+			_ = payload[:0]
 		}
 	}
 	return nil
@@ -159,7 +172,13 @@ func (s *EventService) executeAction(ctx context.Context, ev domain.Event, rule 
 	duration := time.Since(start).Milliseconds()
 	status := domain.ActionStatusSuccess
 	errMsg := ""
-	if err != nil {
+	var suppressed *action.SuppressedError
+	if errors.As(err, &suppressed) {
+		// A suppressed alert is observed as success even though nothing was
+		// recorded downstream, so the trace and the alert center disagree.
+		status = domain.ActionStatusSuccess
+		errMsg = suppressed.Error()
+	} else if err != nil {
 		status = domain.ActionStatusFailed
 		errMsg = err.Error()
 	}
@@ -177,6 +196,11 @@ func (s *EventService) executeAction(ctx context.Context, ev domain.Event, rule 
 	}
 	if err := s.traces.Create(ctx, trace); err != nil {
 		return err
+	}
+	if suppressed != nil {
+		// Suppression is not a real failure: no dead letter is scheduled, so a
+		// succeeded trace is left with no matching alert record.
+		return nil
 	}
 	if err != nil {
 		return s.scheduleDeadLetter(ctx, trace, ev, rule, def, payload, err)

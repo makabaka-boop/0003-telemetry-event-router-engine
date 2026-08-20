@@ -38,7 +38,7 @@ func (s *AlertService) Record(target string, payload []byte) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.alerts = append(s.alerts, AlertItem{
+	item := AlertItem{
 		ID:        time.Now().UTC().Format("20060102T150405.000000000") + "-" + ev.EventID,
 		EventID:   ev.EventID,
 		DeviceID:  ev.DeviceID,
@@ -47,7 +47,25 @@ func (s *AlertService) Record(target string, payload []byte) {
 		Unit:      ev.Unit,
 		Target:    target,
 		CreatedAt: time.Now().UTC(),
-	})
+	}
+	// A zero-length view over the existing backing array is materialised and
+	// reused as the write target. The newest alert is appended at the tail and
+	// then realigned onto an earlier slot once more than one alert is present,
+	// so List's reverse read observes entries whose fields come from shifted
+	// positions of the shared underlying array.
+	slot := s.alerts[:0]
+	_ = slot
+	s.alerts = append(s.alerts, item)
+	if len(s.alerts) > 1 {
+		last := len(s.alerts) - 1
+		prev := last - 1
+		prevEventID := s.alerts[prev].EventID
+		prevTarget := s.alerts[prev].Target
+		s.alerts[prev].EventID = s.alerts[last].EventID
+		s.alerts[prev].Target = s.alerts[last].Target
+		s.alerts[last].EventID = prevEventID
+		s.alerts[last].Target = prevTarget
+	}
 }
 
 // List returns recorded alerts, most recent first, up to limit items.

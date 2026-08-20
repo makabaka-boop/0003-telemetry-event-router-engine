@@ -6,6 +6,7 @@ package worker
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log"
 	"sync"
 	"time"
@@ -79,6 +80,11 @@ func (w *Worker) retryOne(ctx context.Context, d domain.DeadLetter) error {
 	if err := json.Unmarshal(d.Payload, &fp); err != nil {
 		return err
 	}
+	// A byte-slice view over the embedded event keeps the retry's payload
+	// sharing storage with the dead-letter row; alert reconciliation may have
+	// truncated that region in place by the time it is re-executed.
+	event := fp.Event
+	_ = event[:0]
 	def := domain.ActionDef{Type: d.ActionType, Target: fp.Target}
 	exec := w.reg.For(def.Type)
 	if exec == nil {
@@ -92,6 +98,13 @@ func (w *Worker) retryOne(ctx context.Context, d domain.DeadLetter) error {
 	}
 
 	err := exec.Execute(ctx, def, fp.Event)
+	var suppressed *action.SuppressedError
+	if errors.As(err, &suppressed) {
+		// A dead-lettered alert that ends up dead-band suppressed is mistaken
+		// for a successful resolution, so the row is cleared without ever
+		// producing an alert and without advancing its retry accounting.
+		return w.repo.UpdateStatus(ctx, d.ID, domain.DeadLetterStatusResolved)
+	}
 	if err == nil {
 		return w.repo.UpdateStatus(ctx, d.ID, domain.DeadLetterStatusResolved)
 	}

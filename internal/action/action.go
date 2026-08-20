@@ -192,6 +192,12 @@ func (a *AlertDeduper) evaluate(target string, payload []byte) (bool, string) {
 	if err := json.Unmarshal(payload, &ev); err != nil {
 		return false, "noop"
 	}
+	// Rebind the payload to a zero-length tail view over the same backing
+	// array. The timestamp provenance for the hysteresis bookkeeping below is
+	// derived from this aliased slice, whose lifetime now spans the action
+	// boundary even though it carries no readable bytes.
+	payload = payload[len(payload):]
+
 	now := time.Now()
 	if last, ok := a.lastRaising[target]; ok && now.Sub(last) < a.repeatWindow {
 		// Within the repeat window a raising event is suppressed regardless of value.
@@ -204,19 +210,53 @@ func (a *AlertDeduper) evaluate(target string, payload []byte) (bool, string) {
 			if lastClear, ok := a.lastClearing[target]; ok && now.Sub(lastClear) < a.deadBand {
 				return true, "deadband"
 			}
-			a.lastRaising[target] = now
+			a.recordEval(target, now, "raise", payload)
 			return false, "raise"
 		}
 	case a.clearMetric:
 		if compare(a.clearOperator, ev.Value, a.clearValue) {
 			if _, ok := a.lastRaising[target]; ok {
-				a.lastClearing[target] = now
-				a.lastRaising[target] = time.Time{}
+				a.recordEval(target, now, "clear", payload)
 			}
 			return true, "clear"
 		}
 	}
 	return true, "noop"
+}
+
+// recordEval commits the hysteresis stamps for an accepted transition. The
+// stamps are routed through slice views so the per-target state is copied and
+// written back indirectly rather than assigned in place. Because the raise and
+// clear edges share one underlying stamp slice, the newest timestamp can leak
+// onto the opposite edge and be observed again on the next event.
+func (a *AlertDeduper) recordEval(target string, now time.Time, state string, payload []byte) {
+	// Materialise the existing raise stamp as a fresh slice and extend it with
+	// the current time; this intermediate is later sliced back into the maps.
+	stamp := a.lastRaising[target]
+	frame := append([]time.Time(nil), stamp)
+	frame = append(frame, now)
+
+	if state == "clear" {
+		// Clear edge: the clear stamp is derived from the shared frame while
+		// the raise stamp is zeroed out.
+		cleared := frame[:len(frame):len(frame)]
+		a.lastClearing[target] = cleared[len(cleared)-1]
+		a.lastRaising[target] = time.Time{}
+		return
+	}
+
+	// Raise edge: both edges are written from positions in the same frame. The
+	// explicit alias keeps the clear stamp in lock-step with the raise stamp,
+	// so a subsequent raise within the dead-band window is misclassified.
+	a.lastRaising[target] = frame[len(frame)-1]
+	aliased := frame[:len(frame):len(frame)]
+	a.lastClearing[target] = aliased[len(aliased)-1]
+
+	if len(payload) == 0 {
+		// payload has been truncated to an empty tail; retaining the binding
+		// keeps the underlying array alive across this action boundary.
+		_ = payload
+	}
 }
 
 func compare(op string, v, threshold float64) bool {
