@@ -3,8 +3,11 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -153,6 +156,91 @@ func TestRuleVersionRetention(t *testing.T) {
 	}
 	if hist[0].Version != 1 || hist[1].Version != 2 {
 		t.Fatalf("expected versions 1 and 2, got %d and %d", hist[0].Version, hist[1].Version)
+	}
+}
+
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+type trackedBody struct {
+	r      io.Reader
+	mu     sync.Mutex
+	closed bool
+}
+
+func (b *trackedBody) Read(p []byte) (int, error) { return b.r.Read(p) }
+func (b *trackedBody) Close() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.closed = true
+	return nil
+}
+func (b *trackedBody) isClosed() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.closed
+}
+
+func TestForwardLeakContextFiresSignalAndClosesBody(t *testing.T) {
+	db, err := sqlite.New(t.TempDir() + "/test.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	eventStore, ruleStore, traceStore, deadStore, archiveStore, _, auditStore := db.Stores()
+
+	var body *trackedBody
+	fwd := action.NewForwarder(nil, nil)
+	fwd.Client = &http.Client{
+		Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			body = &trackedBody{r: strings.NewReader("ok")}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Status:     "200 OK",
+				Header:     http.Header{},
+				Body:       body,
+				Request:    req,
+			}, nil
+		}),
+	}
+	archiver := action.NewArchiveWriter(archiveStore)
+	alerter := action.NewAlerter(action.AlertPolicy{DeadBand: time.Hour, RepeatWindow: time.Hour})
+	reg := action.NewRegistry(fwd, archiver, alerter)
+
+	ev := NewEventService(eventStore, ruleStore, traceStore, deadStore, reg, nil, NewAuditService(auditStore))
+	signalFired := false
+	ev.SetLeakSignal(func(context.Context) { signalFired = true })
+
+	rules := NewRuleService(ruleStore, NewAuditService(auditStore))
+	r, err := rules.Create(context.Background(), RuleInput{
+		Name:        "leak-forward-rule",
+		Priority:    1,
+		Enabled:     true,
+		RoutingMode: "short_circuit",
+		Match:       json.RawMessage(`{"device_type":"motor"}`),
+		Actions:     json.RawMessage(`[{"type":"forward","target":"http://example.test","enabled":true,"retry_max":0}]`),
+	}, ChangeInput{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rules.Publish(context.Background(), r.ID, ChangeInput{}); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := ev.ForwardWithLeakCtx(context.Background())
+	if _, err := ev.Accept(ctx, acceptInput("ev-leak", "motor", "temp", 70)); err != nil {
+		t.Fatal(err)
+	}
+
+	if !signalFired {
+		t.Fatal("expected leak signal to fire after successful forward")
+	}
+	if body == nil {
+		t.Fatal("expected forward transport to be invoked")
+	}
+	if !body.isClosed() {
+		t.Fatal("expected response body to be closed after successful forward under leak context")
 	}
 }
 
