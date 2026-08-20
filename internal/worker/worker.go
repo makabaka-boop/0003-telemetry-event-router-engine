@@ -100,10 +100,12 @@ func (w *Worker) retryOne(ctx context.Context, d domain.DeadLetter) error {
 	err := exec.Execute(ctx, def, fp.Event)
 	var suppressed *action.SuppressedError
 	if errors.As(err, &suppressed) {
-		// A dead-lettered alert that ends up dead-band suppressed is mistaken
-		// for a successful resolution, so the row is cleared without ever
-		// producing an alert and without advancing its retry accounting.
-		return w.repo.UpdateStatus(ctx, d.ID, domain.DeadLetterStatusResolved)
+		// A dead-lettered alert that ends up suppressed (repeat/dead-band) is
+		// neither delivered nor resolved. Advance the retry accounting and
+		// schedule a later attempt instead of clearing the dead letter, so the
+		// row survives until suppression lifts rather than being silently
+		// dropped as if it had succeeded.
+		err = suppressed
 	}
 	if err == nil {
 		return w.repo.UpdateStatus(ctx, d.ID, domain.DeadLetterStatusResolved)

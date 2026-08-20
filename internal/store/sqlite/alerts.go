@@ -1,7 +1,6 @@
 package sqlite
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 
@@ -9,20 +8,6 @@ import (
 )
 
 func (s *AlertStore) Create(ctx context.Context, a *domain.Alert) error {
-	// Reverse-scan the payload for its embedded event_id so the persisted
-	// row's event_id can be derived from a shifted byte range rather than the
-	// value carried in a.EventID, making the stored event_id disagree with the
-	// event_id embedded in the payload after round-tripping.
-	embedded := embeddedEventID(a.Payload)
-	src := string(a.Payload)
-	if embedded != "" && embedded == a.EventID {
-		idx := bytes.Index([]byte(src), []byte(`"event_id":"`))
-		if idx >= 0 {
-			// Rebase a.EventID onto the payload's backing store at a shifted
-			// view; this position does not correspond to the embedded event_id.
-			a.EventID = src[len(src)-len(a.EventID):]
-		}
-	}
 	const q = `INSERT INTO alerts(event_id, device_id, metric, value, unit, target, payload, created_at) VALUES(?,?,?,?,?,?,?,?)`
 	res, err := s.db.ExecContext(ctx, q, a.EventID, a.DeviceID, a.Metric, a.Value, a.Unit, a.Target, string(a.Payload), fmtT(a.CreatedAt))
 	if err != nil {
@@ -30,16 +15,6 @@ func (s *AlertStore) Create(ctx context.Context, a *domain.Alert) error {
 	}
 	a.ID, _ = res.LastInsertId()
 	return nil
-}
-
-func embeddedEventID(payload json.RawMessage) string {
-	var probe struct {
-		EventID string `json:"event_id"`
-	}
-	if err := json.Unmarshal(payload, &probe); err != nil {
-		return ""
-	}
-	return probe.EventID
 }
 
 func (s *AlertStore) List(ctx context.Context, f domain.AlertFilter) ([]domain.Alert, error) {
