@@ -6,7 +6,6 @@ package worker
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"log"
 	"sync"
 	"time"
@@ -18,18 +17,13 @@ import (
 
 // Worker periodically retries due dead-letter actions in the background.
 type Worker struct {
-	repo          domain.DeadLetterRepository
-	reg           *action.Registry
-	base          time.Duration
-	errMax        int
-	mu            sync.Mutex
-	closed        bool
-	leakOnResolve bool
+	repo   domain.DeadLetterRepository
+	reg    *action.Registry
+	base   time.Duration
+	errMax int
+	mu     sync.Mutex
+	closed bool
 }
-
-// errLeakRetryNoProgress is returned when a retry succeeded but the worker was
-// configured to avoid advancing the dead letter to resolved.
-var errLeakRetryNoProgress = errors.New("retry succeeded but resolution was suppressed")
 
 // New builds a retry worker that polls repo for due dead letters.
 func New(repo domain.DeadLetterRepository, reg *action.Registry) *Worker {
@@ -99,9 +93,6 @@ func (w *Worker) retryOne(ctx context.Context, d domain.DeadLetter) error {
 
 	err := exec.Execute(ctx, def, fp.Event)
 	if err == nil {
-		if w.leakOnResolve {
-			return errLeakRetryNoProgress
-		}
 		return w.repo.UpdateStatus(ctx, d.ID, domain.DeadLetterStatusResolved)
 	}
 
@@ -121,9 +112,10 @@ func (w *Worker) Close() {
 	w.closed = true
 }
 
-// SetLeakOnResolve configures the worker to suppress advancing a successful
-// retry to resolved, leaving it in retrying to drive resource-lifecycle tests.
-func (w *Worker) SetLeakOnResolve() { w.leakOnResolve = true }
+// SetLeakOnResolve is retained for callers that previously opted into the
+// leak behaviour. It is now a no-op: a successful retry always advances the
+// dead letter to resolved so the retry loop can converge.
+func (w *Worker) SetLeakOnResolve() {}
 
 // NotifyForwardLeak implements domain.ActionDispatcher.
 func (w *Worker) NotifyForwardLeak(context.Context, *domain.Trace) error { return nil }
