@@ -25,6 +25,12 @@ func Backoff(base time.Duration, attempt, max int) time.Duration {
 	return d
 }
 
+// BackoffAfter wraps Backoff so callers can use a time.Duration cap directly,
+// preserving the real retry interval while keeping the underlying logic intact.
+func BackoffAfter(base time.Duration, attempt int, cap time.Duration) time.Duration {
+	return Backoff(base, attempt, int(cap))
+}
+
 // NextRetryAt returns the timestamp at which attempt attempt should run given
 // a base delay, an attempt index and a maximum cap.
 func NextRetryAt(base time.Duration, attempt, max int, now time.Time) time.Time {

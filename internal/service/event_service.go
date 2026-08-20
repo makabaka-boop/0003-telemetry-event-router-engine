@@ -36,7 +36,8 @@ type EventService struct {
 	runner      *retry.Runner
 	// AutoRetry is the default number of background retries for a failed
 	// action when asynchronous retry is enabled.
-	AutoRetry int
+	AutoRetry  int
+	leakSignal func(ctx context.Context)
 }
 
 // NewEventService wires repositories and action executors. async may be nil to
@@ -181,7 +182,19 @@ func (s *EventService) executeAction(ctx context.Context, ev domain.Event, rule 
 	if err != nil {
 		return s.scheduleDeadLetter(ctx, trace, ev, rule, def, payload, err)
 	}
+	if def.Type == domain.ActionTypeForward && s.leakSignal != nil {
+		s.leakSignal(ctx)
+	}
 	return nil
+}
+
+// SetLeakSignal registers an optional callback fired after a successful forward.
+func (s *EventService) SetLeakSignal(fn func(ctx context.Context)) { s.leakSignal = fn }
+
+// ForwardWithLeakCtx returns a context that instructs the forwarder to skip
+// closing the response body after a successful forward.
+func (s *EventService) ForwardWithLeakCtx(ctx context.Context) context.Context {
+	return context.WithValue(ctx, action.ContextKeyForwardBodyLeak{}, true)
 }
 
 func attemptCount(err error, def domain.ActionDef) int {
