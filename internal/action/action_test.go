@@ -66,6 +66,41 @@ func TestAlertDeadBandAndRepeatSuppression(t *testing.T) {
 	}
 }
 
+func TestAlertRepeatWindowShorterThanDeadBand(t *testing.T) {
+	a := NewAlerter(AlertPolicy{
+		DeadBand:      time.Hour,
+		RepeatWindow:  time.Millisecond,
+		RaiseMetric:   "temp",
+		RaiseOperator: ">=",
+		RaiseValue:    80,
+	})
+	accepted := 0
+	a.SetOnAccept(func(string, []byte) { accepted++ })
+	def := domain.ActionDef{Type: domain.ActionTypeAlert, Target: "pager"}
+	payload := []byte(`{"event_id":"e1","device_id":"d1","metric":"temp","value":90}`)
+
+	if err := a.Execute(nil, def, payload); err != nil {
+		t.Fatalf("first raise should be accepted: %v", err)
+	}
+	// A repeat within the repeat window is suppressed.
+	if err := a.Execute(nil, def, payload); err == nil {
+		t.Fatal("repeat within window should be suppressed")
+	}
+	// After the repeat window but still inside the dead band, the raise must
+	// re-alarm; the dead-band branch must not swallow it.
+	time.Sleep(5 * time.Millisecond)
+	err := a.Execute(nil, def, payload)
+	if se, ok := err.(*SuppressedError); ok {
+		t.Fatalf("raise outside repeat window should re-alarm, got suppression state=%q", se.State)
+	}
+	if err != nil {
+		t.Fatalf("raise outside repeat window should re-alarm, got %v", err)
+	}
+	if accepted != 2 {
+		t.Fatalf("expected 2 accepted alerts, got %d", accepted)
+	}
+}
+
 func TestAlertClearTransition(t *testing.T) {
 	a := NewAlerter(AlertPolicy{
 		DeadBand:      time.Hour,

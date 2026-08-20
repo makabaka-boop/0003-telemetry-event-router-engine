@@ -262,6 +262,29 @@ func TestEventReplayAndReroute(t *testing.T) {
 	}
 }
 
+func TestAlertServiceRecordKeepsEventIDAndTarget(t *testing.T) {
+	s := NewAlertService()
+	s.Record("pager-a", []byte(`{"event_id":"ev-101","device_id":"dev-1","metric":"temp","value":91,"unit":"C"}`))
+	s.Record("pager-b", []byte(`{"event_id":"ev-202","device_id":"dev-2","metric":"humidity","value":55,"unit":"%"}`))
+
+	items := s.List(10)
+	if len(items) != 2 {
+		t.Fatalf("expected 2 alerts, got %d", len(items))
+	}
+	// Map each returned item back to its payload value so we can assert the
+	// event_id and target always belong to the same record.
+	byValue := map[float64]AlertItem{}
+	for _, it := range items {
+		byValue[it.Value] = it
+	}
+	if it, ok := byValue[91]; !ok || it.EventID != "ev-101" || it.Target != "pager-a" {
+		t.Fatalf("alert for value 91 has wrong identity: %+v", it)
+	}
+	if it, ok := byValue[55]; !ok || it.EventID != "ev-202" || it.Target != "pager-b" {
+		t.Fatalf("alert for value 55 has wrong identity: %+v", it)
+	}
+}
+
 func TestAuditRecorded(t *testing.T) {
 	ctx, _, rules, query, _, _, _ := newTestEnv(t)
 	if _, err := rules.Create(ctx, RuleInput{
