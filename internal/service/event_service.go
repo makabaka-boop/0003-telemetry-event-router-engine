@@ -152,7 +152,9 @@ func (s *EventService) executeAction(ctx context.Context, ev domain.Event, rule 
 		return fmt.Errorf("unknown action type %q", def.Type)
 	}
 
-	fn := func() error { return exec.Execute(ctx, def, payload) }
+	fn := func(attemptCtx context.Context) error {
+		return exec.Execute(attemptCtx, def, payload)
+	}
 	err := s.runner.Do(ctx, def, fn)
 	attempts := attemptCount(err, def)
 

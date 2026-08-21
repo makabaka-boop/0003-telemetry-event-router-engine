@@ -39,6 +39,10 @@ const (
 	ActionTypeAlert   = "alert"
 )
 
+// DefaultActionAttemptTimeout bounds action definitions that do not provide an
+// explicit timeout.
+const DefaultActionAttemptTimeout = 5 * time.Second
+
 // Routing modes.
 const (
 	RoutingModeShortCircuit = "short_circuit"
@@ -120,6 +124,16 @@ type ActionDef struct {
 	RetryMax       int    `json:"retry_max"`
 	RetryBackoffMs int    `json:"retry_backoff_ms"`
 	Enabled        bool   `json:"enabled"`
+}
+
+// AttemptTimeout returns the maximum duration available to an action attempt.
+// Non-positive values use the service default so every executor receives a
+// bounded context.
+func (d ActionDef) AttemptTimeout() time.Duration {
+	if d.TimeoutMs <= 0 {
+		return DefaultActionAttemptTimeout
+	}
+	return time.Duration(d.TimeoutMs) * time.Millisecond
 }
 
 // MatchCondition expresses rule match criteria.

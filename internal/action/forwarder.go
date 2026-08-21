@@ -23,7 +23,7 @@ type Forwarder struct {
 // nil, signature verification and circuit breaking are disabled respectively.
 func NewForwarder(signer *Signer, breaker *CircuitBreaker) *Forwarder {
 	return &Forwarder{
-		Client:  &http.Client{Timeout: 5 * time.Second},
+		Client:  &http.Client{},
 		Signer:  signer,
 		Breaker: breaker,
 	}
@@ -43,19 +43,11 @@ func (f *Forwarder) Execute(ctx context.Context, def domain.ActionDef, payload [
 }
 
 func (f *Forwarder) do(ctx context.Context, def domain.ActionDef, payload []byte) error {
-	c := f.Client
-	if def.TimeoutMs > 0 {
-		c = &http.Client{Timeout: time.Duration(def.TimeoutMs) * time.Millisecond}
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, def.Target, bytes.NewReader(payload))
+	req, err := f.newRequest(ctx, def, payload)
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Content-Type", "application/json")
-	if f.Signer != nil {
-		req.Header.Set("X-Signature", f.Signer.Sign(payload))
-	}
-	resp, err := c.Do(req)
+	resp, err := f.Client.Do(req)
 	if err != nil {
 		return err
 	}
@@ -65,4 +57,18 @@ func (f *Forwarder) do(ctx context.Context, def domain.ActionDef, payload []byte
 		return fmt.Errorf("forward target returned %d", resp.StatusCode)
 	}
 	return nil
+}
+
+// newRequest constructs a forward request whose lifetime is controlled by the
+// attempt context supplied by the retry runner.
+func (f *Forwarder) newRequest(ctx context.Context, def domain.ActionDef, payload []byte) (*http.Request, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, def.Target, bytes.NewReader(payload))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if f.Signer != nil {
+		req.Header.Set("X-Signature", f.Signer.Sign(payload))
+	}
+	return req, nil
 }
