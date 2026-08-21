@@ -129,6 +129,7 @@ type AlertFilter struct {
 	DeviceID string
 	Metric   string
 	Target   string
+	StateKey string
 	Limit    int
 	Offset   int
 }

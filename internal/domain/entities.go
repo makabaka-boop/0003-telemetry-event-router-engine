@@ -155,6 +155,7 @@ type Alert struct {
 	Value     float64         `json:"value"`
 	Unit      string          `json:"unit"`
 	Target    string          `json:"target"`
+	StateKey  string          `json:"-"`
 	Payload   json.RawMessage `json:"payload"`
 	CreatedAt time.Time       `json:"created_at"`
 }

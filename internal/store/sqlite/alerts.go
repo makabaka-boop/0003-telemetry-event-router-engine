@@ -8,8 +8,12 @@ import (
 )
 
 func (s *AlertStore) Create(ctx context.Context, a *domain.Alert) error {
-	const q = `INSERT INTO alerts(event_id, device_id, metric, value, unit, target, payload, created_at) VALUES(?,?,?,?,?,?,?,?)`
-	res, err := s.db.ExecContext(ctx, q, a.EventID, a.DeviceID, a.Metric, a.Value, a.Unit, a.Target, string(a.Payload), fmtT(a.CreatedAt))
+	const q = `INSERT INTO alerts(event_id, device_id, metric, value, unit, target, state_key, payload, created_at) VALUES(?,?,?,?,?,?,?,?,?)`
+	stateKey := a.StateKey
+	if stateKey == "" {
+		stateKey = a.Target
+	}
+	res, err := s.db.ExecContext(ctx, q, a.EventID, a.DeviceID, a.Metric, a.Value, a.Unit, a.Target, stateKey, string(a.Payload), fmtT(a.CreatedAt))
 	if err != nil {
 		return err
 	}
@@ -18,7 +22,7 @@ func (s *AlertStore) Create(ctx context.Context, a *domain.Alert) error {
 }
 
 func (s *AlertStore) List(ctx context.Context, f domain.AlertFilter) ([]domain.Alert, error) {
-	q := `SELECT id, event_id, device_id, metric, value, unit, target, payload, created_at FROM alerts WHERE 1=1`
+	q := `SELECT id, event_id, device_id, metric, value, unit, target, state_key, payload, created_at FROM alerts WHERE 1=1`
 	var args []any
 	if f.DeviceID != "" {
 		q += ` AND device_id=?`
@@ -32,6 +36,10 @@ func (s *AlertStore) List(ctx context.Context, f domain.AlertFilter) ([]domain.A
 		q += ` AND target=?`
 		args = append(args, f.Target)
 	}
+	if f.StateKey != "" {
+		q += ` AND state_key=?`
+		args = append(args, f.StateKey)
+	}
 	q += ` ORDER BY id DESC LIMIT ? OFFSET ?`
 	args = append(args, defaultLimit(f.Limit), f.Offset)
 	rows, err := s.db.QueryContext(ctx, q, args...)
@@ -43,7 +51,7 @@ func (s *AlertStore) List(ctx context.Context, f domain.AlertFilter) ([]domain.A
 	for rows.Next() {
 		var a domain.Alert
 		var payload, createdAt string
-		if err := rows.Scan(&a.ID, &a.EventID, &a.DeviceID, &a.Metric, &a.Value, &a.Unit, &a.Target, &payload, &createdAt); err != nil {
+		if err := rows.Scan(&a.ID, &a.EventID, &a.DeviceID, &a.Metric, &a.Value, &a.Unit, &a.Target, &a.StateKey, &payload, &createdAt); err != nil {
 			return nil, err
 		}
 		a.Payload = json.RawMessage(payload)

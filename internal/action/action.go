@@ -77,8 +77,7 @@ func (w *ArchiveWriter) Execute(ctx context.Context, def domain.ActionDef, paylo
 type AlertDeduper struct {
 	mu            sync.Mutex
 	fail          map[string]bool
-	lastRaising   map[string]time.Time
-	lastClearing  map[string]time.Time
+	state         alertLifecycle
 	deadBand      time.Duration
 	repeatWindow  time.Duration
 	raiseMetric   string
@@ -88,6 +87,41 @@ type AlertDeduper struct {
 	clearOperator string
 	clearValue    float64
 	onAccept      func(target string, payload []byte)
+	onAcceptState func(AlertAcceptance)
+}
+
+// AlertAcceptance contains the routing metadata associated with an accepted
+// alert. StateKey is kept alongside the original target for durable records.
+type AlertAcceptance struct {
+	Target   string
+	StateKey string
+	Payload  []byte
+}
+
+type alertLifecycle struct {
+	key          string
+	lastRaising  time.Time
+	lastClearing time.Time
+}
+
+type alertStateContextKey struct{}
+
+// AlertStateKey returns the stable marker used by the alert lifecycle.
+func AlertStateKey(target, _ string) string { return target }
+
+// WithAlertStateKey attaches the lifecycle marker to an action execution.
+func WithAlertStateKey(ctx context.Context, target, deviceID string) context.Context {
+	return context.WithValue(ctx, alertStateContextKey{}, AlertStateKey(target, deviceID))
+}
+
+func stateKeyFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	if key, ok := ctx.Value(alertStateContextKey{}).(string); ok {
+		return key
+	}
+	return ""
 }
 
 // AlertPolicy configures the alert reconciliation behaviour.
@@ -117,8 +151,6 @@ func NewAlerter(policy AlertPolicy) *AlertDeduper {
 	}
 	return &AlertDeduper{
 		fail:          make(map[string]bool),
-		lastRaising:   make(map[string]time.Time),
-		lastClearing:  make(map[string]time.Time),
 		deadBand:      policy.DeadBand,
 		repeatWindow:  policy.RepeatWindow,
 		raiseMetric:   policy.RaiseMetric,
@@ -137,6 +169,14 @@ func (a *AlertDeduper) SetOnAccept(fn func(target string, payload []byte)) {
 	a.onAccept = fn
 }
 
+// SetOnAcceptWithState registers a callback that receives the lifecycle marker
+// in addition to the original action target.
+func (a *AlertDeduper) SetOnAcceptWithState(fn func(AlertAcceptance)) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.onAcceptState = fn
+}
+
 // SetFailure toggles whether an alert target fails (for testing retry/dead-letter).
 func (a *AlertDeduper) SetFailure(target string, fail bool) {
 	a.mu.Lock()
@@ -146,15 +186,27 @@ func (a *AlertDeduper) SetFailure(target string, fail bool) {
 
 // Execute evaluates dead-band hysteresis and repeat suppression before
 // accepting an alert; suppressed or cleared alerts return ErrAlertSuppressed.
-func (a *AlertDeduper) Execute(_ context.Context, def domain.ActionDef, payload []byte) error {
+func (a *AlertDeduper) Execute(ctx context.Context, def domain.ActionDef, payload []byte) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.fail[def.Target] {
 		return errUnavailable(def.Target)
 	}
-	suppressed, state := a.evaluate(def.Target, payload)
+	stateKey := stateKeyFromContext(ctx)
+	if stateKey == "" {
+		var envelope struct {
+			DeviceID string `json:"device_id"`
+		}
+		_ = json.Unmarshal(payload, &envelope)
+		stateKey = AlertStateKey(def.Target, envelope.DeviceID)
+	}
+	suppressed, state := a.evaluate(stateKey, payload)
 	if suppressed {
 		return &SuppressedError{Target: def.Target, State: state}
+	}
+	accepted := AlertAcceptance{Target: def.Target, StateKey: stateKey, Payload: payload}
+	if fn := a.onAcceptState; fn != nil {
+		fn(accepted)
 	}
 	fn := a.onAccept
 	if fn != nil {
@@ -183,7 +235,7 @@ type targetUnavailableError struct{ target string }
 func (e *targetUnavailableError) Error() string { return "alert target " + e.target + " unavailable" }
 
 // evaluate returns whether the alert should be suppressed and the state.
-func (a *AlertDeduper) evaluate(target string, payload []byte) (bool, string) {
+func (a *AlertDeduper) evaluate(stateKey string, payload []byte) (bool, string) {
 	var ev struct {
 		EventID string  `json:"event_id"`
 		Metric  string  `json:"metric"`
@@ -193,7 +245,7 @@ func (a *AlertDeduper) evaluate(target string, payload []byte) (bool, string) {
 		return false, "noop"
 	}
 	now := time.Now()
-	if last, ok := a.lastRaising[target]; ok && now.Sub(last) < a.repeatWindow {
+	if !a.state.lastRaising.IsZero() && now.Sub(a.state.lastRaising) < a.repeatWindow {
 		// Within the repeat window a raising event is suppressed regardless of value.
 		return true, "repeat"
 	}
@@ -201,17 +253,19 @@ func (a *AlertDeduper) evaluate(target string, payload []byte) (bool, string) {
 	switch ev.Metric {
 	case a.raiseMetric:
 		if compare(a.raiseOperator, ev.Value, a.raiseValue) {
-			if lastClear, ok := a.lastClearing[target]; ok && now.Sub(lastClear) < a.deadBand {
+			if !a.state.lastClearing.IsZero() && now.Sub(a.state.lastClearing) < a.deadBand {
 				return true, "deadband"
 			}
-			a.lastRaising[target] = now
+			a.state.key = stateKey
+			a.state.lastRaising = now
 			return false, "raise"
 		}
 	case a.clearMetric:
 		if compare(a.clearOperator, ev.Value, a.clearValue) {
-			if _, ok := a.lastRaising[target]; ok {
-				a.lastClearing[target] = now
-				a.lastRaising[target] = time.Time{}
+			if !a.state.lastRaising.IsZero() {
+				a.state.key = stateKey
+				a.state.lastClearing = now
+				a.state.lastRaising = time.Time{}
 			}
 			return true, "clear"
 		}

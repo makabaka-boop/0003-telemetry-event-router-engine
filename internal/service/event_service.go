@@ -152,7 +152,12 @@ func (s *EventService) executeAction(ctx context.Context, ev domain.Event, rule 
 		return fmt.Errorf("unknown action type %q", def.Type)
 	}
 
-	fn := func() error { return exec.Execute(ctx, def, payload) }
+	actionCtx := ctx
+	if def.Type == domain.ActionTypeAlert {
+		// Carry the alert lifecycle marker through retries and the executor.
+		actionCtx = action.WithAlertStateKey(ctx, def.Target, ev.DeviceID)
+	}
+	fn := func() error { return exec.Execute(actionCtx, def, payload) }
 	err := s.runner.Do(ctx, def, fn)
 	attempts := attemptCount(err, def)
 

@@ -50,17 +50,18 @@ func main() {
 	})
 	alertCenter := service.NewAlertService()
 	// Persist accepted alerts into the alert store and the in-memory center.
-	alerter.SetOnAccept(func(target string, payload []byte) {
-		alertCenter.Record(target, payload)
-		if ev, ok := decodeAlertEvent(payload); ok {
+	alerter.SetOnAcceptWithState(func(accepted action.AlertAcceptance) {
+		alertCenter.Record(accepted.Target, accepted.Payload)
+		if ev, ok := decodeAlertEvent(accepted.Payload); ok {
 			rec := &domain.Alert{
 				EventID:   ev.EventID,
 				DeviceID:  ev.DeviceID,
 				Metric:    ev.Metric,
 				Value:     ev.Value,
 				Unit:      ev.Unit,
-				Target:    target,
-				Payload:   payload,
+				Target:    accepted.Target,
+				StateKey:  accepted.StateKey,
+				Payload:   accepted.Payload,
 				CreatedAt: time.Now().UTC(),
 			}
 			_ = alertStore.Create(context.Background(), rec)

@@ -135,6 +135,10 @@ CREATE TABLE IF NOT EXISTS audit_log (
 CREATE INDEX IF NOT EXISTS idx_audit_entity ON audit_log(entity_type, entity_id);
 CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_log(created_at);
 `,
+	`
+ALTER TABLE alerts ADD COLUMN state_key TEXT NOT NULL DEFAULT '';
+CREATE INDEX IF NOT EXISTS idx_alerts_state_key ON alerts(state_key, created_at);
+`,
 }
 
 // migrate applies all pending migrations in a transaction.
