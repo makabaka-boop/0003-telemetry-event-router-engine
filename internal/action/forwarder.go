@@ -31,11 +31,14 @@ func NewForwarder(signer *Signer, breaker *CircuitBreaker) *Forwarder {
 
 // Execute forwards the payload to def.Target applying the per-action timeout.
 func (f *Forwarder) Execute(ctx context.Context, def domain.ActionDef, payload []byte) error {
+	executionCtx, cancel := forwardContext(ctx, def.TimeoutMs)
+	defer cancel()
+
 	if f.Breaker != nil && !f.Breaker.Allow(def.Target) {
 		return fmt.Errorf("forward target %s circuit open", def.Target)
 	}
 	start := time.Now()
-	err := f.do(ctx, def, payload)
+	err := f.do(executionCtx, def, payload)
 	if f.Breaker != nil {
 		f.Breaker.Record(def.Target, err == nil, time.Since(start))
 	}
@@ -43,10 +46,6 @@ func (f *Forwarder) Execute(ctx context.Context, def domain.ActionDef, payload [
 }
 
 func (f *Forwarder) do(ctx context.Context, def domain.ActionDef, payload []byte) error {
-	c := f.Client
-	if def.TimeoutMs > 0 {
-		c = &http.Client{Timeout: time.Duration(def.TimeoutMs) * time.Millisecond}
-	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, def.Target, bytes.NewReader(payload))
 	if err != nil {
 		return err
@@ -55,7 +54,7 @@ func (f *Forwarder) do(ctx context.Context, def domain.ActionDef, payload []byte
 	if f.Signer != nil {
 		req.Header.Set("X-Signature", f.Signer.Sign(payload))
 	}
-	resp, err := c.Do(req)
+	resp, err := f.Client.Do(req)
 	if err != nil {
 		return err
 	}
@@ -66,3 +65,20 @@ func (f *Forwarder) do(ctx context.Context, def domain.ActionDef, payload []byte
 	}
 	return nil
 }
+
+func forwardContext(ctx context.Context, timeoutMs int) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, hasDeadline := ctx.Deadline(); hasDeadline {
+		return ctx, noCancel
+	}
+	if timeoutMs <= 0 {
+		return ctx, noCancel
+	}
+
+	timeout := time.Duration(timeoutMs) * time.Millisecond
+	return context.WithTimeout(ctx, timeout)
+}
+
+func noCancel() {}
