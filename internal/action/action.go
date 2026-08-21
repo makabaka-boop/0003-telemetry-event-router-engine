@@ -73,11 +73,13 @@ func (w *ArchiveWriter) Execute(ctx context.Context, def domain.ActionDef, paylo
 }
 
 // AlertDeduper applies dead-band hysteresis and repeat suppression so noisy
-// sensors do not trigger a flood of identical alerts.
+// sensors do not trigger a flood of identical alerts. Reconciliation state is
+// scoped per (target, device) state key so that an alert raised for one device
+// or action target never suppresses an independent alert for another.
 type AlertDeduper struct {
 	mu            sync.Mutex
 	fail          map[string]bool
-	state         alertLifecycle
+	states        map[string]*alertLifecycle
 	deadBand      time.Duration
 	repeatWindow  time.Duration
 	raiseMetric   string
@@ -98,16 +100,25 @@ type AlertAcceptance struct {
 	Payload  []byte
 }
 
+// alertLifecycle tracks the raise/clear timestamps for a single (target,
+// device) state key. Each state key owns an independent lifecycle so that
+// repeat suppression, dead-band hysteresis and clear transitions are scoped
+// per device and per action target.
 type alertLifecycle struct {
-	key          string
 	lastRaising  time.Time
 	lastClearing time.Time
 }
 
 type alertStateContextKey struct{}
 
-// AlertStateKey returns the stable marker used by the alert lifecycle.
-func AlertStateKey(target, _ string) string { return target }
+// AlertStateKey returns the stable marker used to scope the alert lifecycle.
+// It combines the action target with the originating device so that repeat
+// suppression never crosses device or target boundaries: an alert raised for
+// one device does not suppress a valid alert for another device or for a
+// different action target.
+func AlertStateKey(target, deviceID string) string {
+	return target + ":" + deviceID
+}
 
 // WithAlertStateKey attaches the lifecycle marker to an action execution.
 func WithAlertStateKey(ctx context.Context, target, deviceID string) context.Context {
@@ -151,6 +162,7 @@ func NewAlerter(policy AlertPolicy) *AlertDeduper {
 	}
 	return &AlertDeduper{
 		fail:          make(map[string]bool),
+		states:        make(map[string]*alertLifecycle),
 		deadBand:      policy.DeadBand,
 		repeatWindow:  policy.RepeatWindow,
 		raiseMetric:   policy.RaiseMetric,
@@ -234,7 +246,10 @@ type targetUnavailableError struct{ target string }
 
 func (e *targetUnavailableError) Error() string { return "alert target " + e.target + " unavailable" }
 
-// evaluate returns whether the alert should be suppressed and the state.
+// evaluate returns whether the alert should be suppressed and the state. State
+// (raise/clear timestamps) is looked up and written by stateKey so that each
+// (target, device) pair maintains an independent lifecycle and cannot suppress
+// an alert for a different device or target.
 func (a *AlertDeduper) evaluate(stateKey string, payload []byte) (bool, string) {
 	var ev struct {
 		EventID string  `json:"event_id"`
@@ -245,7 +260,8 @@ func (a *AlertDeduper) evaluate(stateKey string, payload []byte) (bool, string) 
 		return false, "noop"
 	}
 	now := time.Now()
-	if !a.state.lastRaising.IsZero() && now.Sub(a.state.lastRaising) < a.repeatWindow {
+	st := a.stateFor(stateKey)
+	if !st.lastRaising.IsZero() && now.Sub(st.lastRaising) < a.repeatWindow {
 		// Within the repeat window a raising event is suppressed regardless of value.
 		return true, "repeat"
 	}
@@ -253,24 +269,32 @@ func (a *AlertDeduper) evaluate(stateKey string, payload []byte) (bool, string) 
 	switch ev.Metric {
 	case a.raiseMetric:
 		if compare(a.raiseOperator, ev.Value, a.raiseValue) {
-			if !a.state.lastClearing.IsZero() && now.Sub(a.state.lastClearing) < a.deadBand {
+			if !st.lastClearing.IsZero() && now.Sub(st.lastClearing) < a.deadBand {
 				return true, "deadband"
 			}
-			a.state.key = stateKey
-			a.state.lastRaising = now
+			st.lastRaising = now
 			return false, "raise"
 		}
 	case a.clearMetric:
 		if compare(a.clearOperator, ev.Value, a.clearValue) {
-			if !a.state.lastRaising.IsZero() {
-				a.state.key = stateKey
-				a.state.lastClearing = now
-				a.state.lastRaising = time.Time{}
+			if !st.lastRaising.IsZero() {
+				st.lastClearing = now
+				st.lastRaising = time.Time{}
 			}
 			return true, "clear"
 		}
 	}
 	return true, "noop"
+}
+
+// stateFor returns the lifecycle record for stateKey, creating it on first use.
+func (a *AlertDeduper) stateFor(stateKey string) *alertLifecycle {
+	if st, ok := a.states[stateKey]; ok {
+		return st
+	}
+	st := &alertLifecycle{}
+	a.states[stateKey] = st
+	return st
 }
 
 func compare(op string, v, threshold float64) bool {
