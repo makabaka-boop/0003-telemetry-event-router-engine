@@ -178,3 +178,76 @@ func TestArchivesAlertsAuditEndpoints(t *testing.T) {
 		t.Fatalf("audit: expected 200, got %d", rec.Code)
 	}
 }
+
+func TestArchivesEndpointPreservesPayloadPerEvent(t *testing.T) {
+	db, err := sqlite.New(t.TempDir() + "/archives.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	_, _, _, _, archiveStore, _, _ := db.Stores()
+
+	writer := action.NewArchiveWriter(archiveStore)
+	archiveDef := domain.ActionDef{Type: domain.ActionTypeArchive, Target: "telemetry-archive", Enabled: true}
+	payloads := [][]byte{
+		[]byte(`{"event_id":"event-001","device_id":"device-01","metric":"temp","value":21}`),
+		[]byte(`{"event_id":"event-002","device_id":"device-02","metric":"temp","value":22}`),
+	}
+	if len(payloads[0]) != len(payloads[1]) {
+		t.Fatalf("test payload lengths differ: %d and %d", len(payloads[0]), len(payloads[1]))
+	}
+	for _, payload := range payloads {
+		if err := writer.Execute(context.Background(), archiveDef, payload); err != nil {
+			t.Fatalf("archive payload: %v", err)
+		}
+	}
+
+	query := service.NewQueryService(nil, nil, nil, archiveStore, nil)
+	h := NewHandler(nil, nil, query, nil, nil, "test").Router()
+	rec := doReq(t, h, http.MethodGet, "/api/v1/archives?target=telemetry-archive", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("archives: expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	var records []domain.ArchiveRecord
+	if err := json.Unmarshal(rec.Body.Bytes(), &records); err != nil {
+		t.Fatalf("decode archives response: %v", err)
+	}
+	if len(records) != 2 {
+		t.Fatalf("expected 2 archive records, got %d", len(records))
+	}
+
+	wantDevices := map[string]string{
+		"event-001": "device-01",
+		"event-002": "device-02",
+	}
+	seen := make(map[string]bool, len(records))
+	for _, record := range records {
+		wantDevice, ok := wantDevices[record.EventID]
+		if !ok {
+			t.Errorf("unexpected archive record event_id %q", record.EventID)
+			continue
+		}
+		seen[record.EventID] = true
+
+		var payload struct {
+			EventID  string `json:"event_id"`
+			DeviceID string `json:"device_id"`
+		}
+		if err := json.Unmarshal(record.Payload, &payload); err != nil {
+			t.Errorf("decode payload for record %q: %v", record.EventID, err)
+			continue
+		}
+		if payload.EventID != record.EventID {
+			t.Errorf("record event_id %q contains payload.event_id %q", record.EventID, payload.EventID)
+		}
+		if payload.DeviceID != wantDevice {
+			t.Errorf("record event_id %q contains payload.device_id %q, want %q", record.EventID, payload.DeviceID, wantDevice)
+		}
+	}
+	for eventID := range wantDevices {
+		if !seen[eventID] {
+			t.Errorf("missing archive record event_id %q", eventID)
+		}
+	}
+}
