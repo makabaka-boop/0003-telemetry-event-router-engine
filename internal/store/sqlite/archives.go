@@ -49,7 +49,6 @@ func (s *ArchiveStore) List(ctx context.Context, f domain.ArchiveFilter) (domain
 	defer rows.Close()
 
 	batch := domain.NewArchiveBatch(limit, f.Offset)
-	var payloadBuf []byte
 
 	for rows.Next() {
 		var record domain.ArchiveRecord
@@ -66,8 +65,14 @@ func (s *ArchiveStore) List(ctx context.Context, f domain.ArchiveFilter) (domain
 			return domain.ArchiveBatch{}, err
 		}
 
-		payloadBuf = append(payloadBuf[:0], payload...)
-		record.Payload = json.RawMessage(payloadBuf)
+		// Copy the scanned payload into a slice owned by this record. A
+		// shared scratch buffer (or the driver's reused []byte) would be
+		// aliased by every record in the batch, so once the loop advances the
+		// next row overwrites it; every record's Payload would then decode to
+		// the last-scanned event even though EventID stayed correct. The
+		// shallow copy QueryService performs across the boundary only copies
+		// slice headers, so the underlying slice must already be isolated.
+		record.Payload = append(json.RawMessage(nil), payload...)
 		record.CreatedAt, _ = parseT(createdAt)
 		batch.Records = append(batch.Records, record)
 	}
