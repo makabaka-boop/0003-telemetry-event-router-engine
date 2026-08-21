@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -187,6 +188,100 @@ func TestForwardActionSuccess(t *testing.T) {
 	}
 	if len(traces) != 1 || traces[0].ActionStatus != domain.ActionStatusSuccess {
 		t.Fatalf("expected 1 successful trace, got %d traces status=%s", len(traces), traceStatus(traces))
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func TestForwardRetryUsesFreshContext(t *testing.T) {
+	var requests atomic.Int32
+	client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if err := req.Context().Err(); err != nil {
+			return nil, err
+		}
+		if requests.Add(1) == 1 {
+			<-req.Context().Done()
+			return nil, req.Context().Err()
+		}
+		return &http.Response{
+			StatusCode: http.StatusNoContent,
+			Status:     "204 No Content",
+			Header:     make(http.Header),
+			Body:       http.NoBody,
+			Request:    req,
+		}, nil
+	})}
+
+	db, err := sqlite.New(t.TempDir() + "/test.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	eventStore, ruleStore, traceStore, deadStore, archiveStore, _, auditStore := db.Stores()
+	forwarder := action.NewForwarder(nil, nil)
+	forwarder.Client = client
+	reg := action.NewRegistry(forwarder, action.NewArchiveWriter(archiveStore), nil)
+	ev := NewEventService(eventStore, ruleStore, traceStore, deadStore, reg, nil, nil)
+	rules := NewRuleService(ruleStore, nil)
+	query := NewQueryService(eventStore, traceStore, deadStore, archiveStore, auditStore)
+	ctx := context.Background()
+
+	r, err := rules.Create(ctx, RuleInput{
+		Name:        "forward-retry-context",
+		Priority:    1,
+		Enabled:     true,
+		RoutingMode: "short_circuit",
+		Match:       json.RawMessage(`{"device_type":"motor"}`),
+		Actions: json.RawMessage(
+			`[{"type":"forward","target":"http://forward.test/events","enabled":true,"retry_max":1,"retry_backoff_ms":0,"timeout_ms":10}]`,
+		),
+	}, ChangeInput{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rules.Publish(ctx, r.ID, ChangeInput{}); err != nil {
+		t.Fatal(err)
+	}
+
+	status, err := ev.Accept(ctx, acceptInput("ev-forward-retry", "motor", "temp", 70))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status != domain.EventStatusRouted {
+		t.Errorf("event status = %q, want %q", status, domain.EventStatusRouted)
+	}
+	if got := requests.Load(); got != 2 {
+		t.Errorf("forward target received %d requests, want 2", got)
+	}
+
+	traces, err := query.ListTraces(ctx, domain.TraceFilter{EventID: "ev-forward-retry"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(traces) != 1 {
+		t.Errorf("got %d traces, want 1", len(traces))
+	} else {
+		if traces[0].ActionType != domain.ActionTypeForward {
+			t.Errorf("trace action type = %q, want %q", traces[0].ActionType, domain.ActionTypeForward)
+		}
+		if traces[0].ActionStatus != domain.ActionStatusSuccess {
+			t.Errorf("trace status = %q, want %q", traces[0].ActionStatus, domain.ActionStatusSuccess)
+		}
+		if traces[0].ErrorMessage != "" {
+			t.Errorf("trace error = %q, want empty", traces[0].ErrorMessage)
+		}
+	}
+
+	deadLetters, err := query.ListDeadLetters(ctx, domain.DeadLetterFilter{Status: domain.DeadLetterStatusOpen})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(deadLetters) != 0 {
+		t.Errorf("got %d open dead letters, want 0", len(deadLetters))
 	}
 }
 
