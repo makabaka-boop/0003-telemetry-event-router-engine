@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -38,6 +39,12 @@ func newTestRegistry(archiveStore domain.ArchiveRepository, _ domain.AlertReposi
 	alerter := action.NewAlerter(action.AlertPolicy{DeadBand: time.Hour, RepeatWindow: time.Hour})
 	forwarder := action.NewForwarder(nil, nil)
 	return action.NewRegistry(forwarder, archiver, alerter), alerter
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (fn roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return fn(req)
 }
 
 func acceptInput(eventID, deviceType, metric string, value float64) AcceptInput {
@@ -187,6 +194,108 @@ func TestForwardActionSuccess(t *testing.T) {
 	}
 	if len(traces) != 1 || traces[0].ActionStatus != domain.ActionStatusSuccess {
 		t.Fatalf("expected 1 successful trace, got %d traces status=%s", len(traces), traceStatus(traces))
+	}
+}
+
+func TestForwardRetryGetsFreshAttemptTimeout(t *testing.T) {
+	ctx := context.Background()
+	var calls atomic.Int32
+	forwarder := action.NewForwarder(nil, nil)
+	forwarder.Client = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		select {
+		case <-req.Context().Done():
+			return nil, req.Context().Err()
+		default:
+		}
+
+		if attempt := calls.Add(1); attempt == 1 {
+			<-req.Context().Done()
+			return nil, req.Context().Err()
+		}
+		return &http.Response{
+			StatusCode: http.StatusNoContent,
+			Status:     "204 No Content",
+			Header:     make(http.Header),
+			Body:       http.NoBody,
+			Request:    req,
+		}, nil
+	})}
+
+	db, err := sqlite.New(t.TempDir() + "/test.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	eventStore, ruleStore, traceStore, deadStore, archiveStore, _, auditStore := db.Stores()
+	reg := action.NewRegistry(forwarder, action.NewArchiveWriter(archiveStore), nil)
+	audit := NewAuditService(auditStore)
+	events := NewEventService(eventStore, ruleStore, traceStore, deadStore, reg, nil, audit)
+	rules := NewRuleService(ruleStore, audit)
+	query := NewQueryService(eventStore, traceStore, deadStore, archiveStore, auditStore)
+
+	target := "http://motor-target.test/telemetry"
+	rule, err := rules.Create(ctx, RuleInput{
+		Name:        "motor-forward-with-retry",
+		Priority:    1,
+		Enabled:     true,
+		RoutingMode: domain.RoutingModeShortCircuit,
+		Match:       json.RawMessage(`{"device_type":"motor"}`),
+		Actions: json.RawMessage(`[{"type":"forward","target":"` + target +
+			`","enabled":true,"retry_max":1,"retry_backoff_ms":1,"timeout_ms":20}]`),
+	}, ChangeInput{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	published, err := rules.Publish(ctx, rule.ID, ChangeInput{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if published.Status != domain.RuleStatusActive {
+		t.Fatalf("expected published rule to be active, got %s", published.Status)
+	}
+
+	status, err := events.Accept(ctx, acceptInput("ev-forward-timeout-retry", "motor", "rpm", 2400))
+	if err != nil {
+		t.Fatalf("accept event: %v", err)
+	}
+	if got := calls.Load(); got != 2 {
+		t.Errorf("target received %d requests, want 2", got)
+	}
+	if status != domain.EventStatusRouted {
+		t.Errorf("event status = %s, want %s", status, domain.EventStatusRouted)
+	}
+
+	traces, err := query.ListTraces(ctx, domain.TraceFilter{EventID: "ev-forward-timeout-retry"})
+	if err != nil {
+		t.Fatalf("list traces: %v", err)
+	}
+	if len(traces) != 1 {
+		t.Errorf("trace count = %d, want 1", len(traces))
+	} else {
+		if traces[0].ActionStatus != domain.ActionStatusSuccess {
+			t.Errorf("trace status = %s, want %s", traces[0].ActionStatus, domain.ActionStatusSuccess)
+		}
+		if traces[0].ErrorMessage != "" {
+			t.Errorf("trace error = %q, want empty", traces[0].ErrorMessage)
+		}
+	}
+
+	deadLetters, err := query.ListDeadLetters(ctx, domain.DeadLetterFilter{})
+	if err != nil {
+		t.Fatalf("list dead letters: %v", err)
+	}
+	if len(deadLetters) != 0 {
+		t.Errorf("dead letter count = %d, want 0", len(deadLetters))
+	}
+
+	persisted, err := query.ListEvents(ctx, domain.EventFilter{DeviceID: "dev-1"})
+	if err != nil {
+		t.Fatalf("list events: %v", err)
+	}
+	if len(persisted) != 1 {
+		t.Errorf("event count = %d, want 1", len(persisted))
+	} else if persisted[0].Status != domain.EventStatusRouted {
+		t.Errorf("persisted event status = %s, want %s", persisted[0].Status, domain.EventStatusRouted)
 	}
 }
 
