@@ -80,6 +80,24 @@ type ArchiveRecord struct {
 	CreatedAt time.Time       `json:"created_at"`
 }
 
+// ArchiveBatch carries archive records across the repository boundary.
+// List metadata stays internal to the read path and is not part of the
+// externally serialized archive representation.
+type ArchiveBatch struct {
+	Records []ArchiveRecord
+	Limit   int
+	Offset  int
+}
+
+// NewArchiveBatch initializes an archive result with the requested window.
+func NewArchiveBatch(limit, offset int) ArchiveBatch {
+	return ArchiveBatch{
+		Records: make([]ArchiveRecord, 0, limit),
+		Limit:   limit,
+		Offset:  offset,
+	}
+}
+
 // ArchiveFilter narrows archive record listings.
 type ArchiveFilter struct {
 	EventID string
@@ -93,7 +111,7 @@ type ArchiveFilter struct {
 // ArchiveRepository persists archive payloads produced by archive actions.
 type ArchiveRepository interface {
 	Create(ctx context.Context, a *ArchiveRecord) error
-	List(ctx context.Context, f ArchiveFilter) ([]ArchiveRecord, error)
+	List(ctx context.Context, f ArchiveFilter) (ArchiveBatch, error)
 }
 
 // AuditEvent is a single entry in the audit log.

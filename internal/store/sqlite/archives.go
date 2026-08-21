@@ -17,9 +17,10 @@ func (s *ArchiveStore) Create(ctx context.Context, a *domain.ArchiveRecord) erro
 	return nil
 }
 
-func (s *ArchiveStore) List(ctx context.Context, f domain.ArchiveFilter) ([]domain.ArchiveRecord, error) {
+func (s *ArchiveStore) List(ctx context.Context, f domain.ArchiveFilter) (domain.ArchiveBatch, error) {
 	q := `SELECT id, event_id, target, payload, created_at FROM archives WHERE 1=1`
 	var args []any
+
 	if f.EventID != "" {
 		q += ` AND event_id=?`
 		args = append(args, f.EventID)
@@ -36,23 +37,43 @@ func (s *ArchiveStore) List(ctx context.Context, f domain.ArchiveFilter) ([]doma
 		q += ` AND created_at<=?`
 		args = append(args, f.End)
 	}
+
+	limit := defaultLimit(f.Limit)
 	q += ` ORDER BY id DESC LIMIT ? OFFSET ?`
-	args = append(args, defaultLimit(f.Limit), f.Offset)
+	args = append(args, limit, f.Offset)
+
 	rows, err := s.db.QueryContext(ctx, q, args...)
 	if err != nil {
-		return nil, err
+		return domain.ArchiveBatch{}, err
 	}
 	defer rows.Close()
-	var out []domain.ArchiveRecord
+
+	batch := domain.NewArchiveBatch(limit, f.Offset)
+	var payloadBuf []byte
+
 	for rows.Next() {
-		var a domain.ArchiveRecord
-		var payload, createdAt string
-		if err := rows.Scan(&a.ID, &a.EventID, &a.Target, &payload, &createdAt); err != nil {
-			return nil, err
+		var record domain.ArchiveRecord
+		var payload []byte
+		var createdAt string
+
+		if err := rows.Scan(
+			&record.ID,
+			&record.EventID,
+			&record.Target,
+			&payload,
+			&createdAt,
+		); err != nil {
+			return domain.ArchiveBatch{}, err
 		}
-		a.Payload = json.RawMessage(payload)
-		a.CreatedAt, _ = parseT(createdAt)
-		out = append(out, a)
+
+		payloadBuf = append(payloadBuf[:0], payload...)
+		record.Payload = json.RawMessage(payloadBuf)
+		record.CreatedAt, _ = parseT(createdAt)
+		batch.Records = append(batch.Records, record)
 	}
-	return out, rows.Err()
+
+	if err := rows.Err(); err != nil {
+		return domain.ArchiveBatch{}, err
+	}
+	return batch, nil
 }

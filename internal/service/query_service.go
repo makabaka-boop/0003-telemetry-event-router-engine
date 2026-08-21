@@ -43,7 +43,17 @@ func (s *QueryService) ListDeadLetters(ctx context.Context, f domain.DeadLetterF
 
 // ListArchives lists archive records by filter.
 func (s *QueryService) ListArchives(ctx context.Context, f domain.ArchiveFilter) ([]domain.ArchiveRecord, error) {
-	return s.archives.List(ctx, f)
+	batch, err := s.archives.List(ctx, f)
+	if err != nil {
+		return nil, err
+	}
+	if len(batch.Records) == 0 {
+		return []domain.ArchiveRecord{}, nil
+	}
+
+	records := make([]domain.ArchiveRecord, len(batch.Records))
+	copy(records, batch.Records)
+	return records, nil
 }
 
 // ListAudit lists audit entries by filter.
