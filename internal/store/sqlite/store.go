@@ -379,8 +379,10 @@ func (s *DeadLetterStore) List(ctx context.Context, f domain.DeadLetterFilter) (
 }
 
 func (s *DeadLetterStore) UpdateStatus(ctx context.Context, id int64, status string) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE dead_letters SET status=?, updated_at=? WHERE id=?`, status, time.Now(), id)
-	return err
+	return s.update(ctx,
+		`UPDATE dead_letters SET status=?, updated_at=? WHERE id=?`,
+		status, time.Now(), id,
+	)
 }
 
 // ListDue returns open or retrying dead letters whose next_retry_at is due.
@@ -426,8 +428,17 @@ func (s *DeadLetterStore) UpdateAttempt(ctx context.Context, id int64, retryCoun
 	if nextRetryAt != nil {
 		next = fmtT(*nextRetryAt)
 	}
-	_, err := s.db.ExecContext(ctx, `UPDATE dead_letters SET retry_count=?, next_retry_at=?, status=?, updated_at=? WHERE id=?`,
-		retryCount, next, status, time.Now(), id)
+	return s.update(ctx,
+		`UPDATE dead_letters SET retry_count=?, next_retry_at=?, status=?, updated_at=? WHERE id=?`,
+		retryCount, next, status, time.Now(), id,
+	)
+}
+
+func (s *DeadLetterStore) update(ctx context.Context, query string, args ...any) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	_, err := s.db.ExecContext(ctx, query, args...)
 	return err
 }
 

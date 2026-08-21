@@ -18,6 +18,43 @@ type Executor interface {
 	Execute(ctx context.Context, def domain.ActionDef, payload []byte) error
 }
 
+const defaultExecutionTimeout = 5 * time.Second
+
+// Execution keeps the context used by an action and the work immediately
+// associated with that invocation under the same deadline.
+type Execution struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+}
+
+// BeginExecution creates the bounded context for an action invocation.
+func BeginExecution(parent context.Context, def domain.ActionDef) *Execution {
+	if parent == nil {
+		parent = context.Background()
+	}
+	timeout := defaultExecutionTimeout
+	if def.TimeoutMs > 0 {
+		timeout = time.Duration(def.TimeoutMs) * time.Millisecond
+	}
+	ctx, cancel := context.WithTimeout(parent, timeout)
+	return &Execution{ctx: ctx, cancel: cancel}
+}
+
+// Context returns the invocation context for related persistence work.
+func (e *Execution) Context() context.Context {
+	return e.ctx
+}
+
+// Execute invokes the selected executor inside this execution scope.
+func (e *Execution) Execute(exec Executor, def domain.ActionDef, payload []byte) error {
+	return exec.Execute(e.ctx, def, payload)
+}
+
+// Cancel releases the resources held by the execution deadline.
+func (e *Execution) Cancel() {
+	e.cancel()
+}
+
 // Registry selects the right executor for an action type. It exists so the
 // service and the asynchronous retry worker share one resolution path.
 type Registry struct {

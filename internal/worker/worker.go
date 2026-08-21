@@ -80,9 +80,13 @@ func (w *Worker) retryOne(ctx context.Context, d domain.DeadLetter) error {
 		return err
 	}
 	def := domain.ActionDef{Type: d.ActionType, Target: fp.Target}
+	execution := action.BeginExecution(ctx, def)
+	defer execution.Cancel()
+	retryCtx := execution.Context()
+
 	exec := w.reg.For(def.Type)
 	if exec == nil {
-		return w.repo.UpdateStatus(ctx, d.ID, domain.DeadLetterStatusOpen)
+		return w.repo.UpdateStatus(retryCtx, d.ID, domain.DeadLetterStatusOpen)
 	}
 
 	attempt := d.RetryCount
@@ -91,18 +95,21 @@ func (w *Worker) retryOne(ctx context.Context, d domain.DeadLetter) error {
 		return nil
 	}
 
-	err := exec.Execute(ctx, def, fp.Event)
+	err := execution.Execute(exec, def, fp.Event)
+	if d.NextRetryAt != nil {
+		execution.Cancel()
+	}
 	if err == nil {
-		return w.repo.UpdateStatus(ctx, d.ID, domain.DeadLetterStatusResolved)
+		return w.repo.UpdateStatus(retryCtx, d.ID, domain.DeadLetterStatusResolved)
 	}
 
 	attempt++
 	if attempt >= w.errMax {
 		// Give up; leave it open but record the latest attempt.
-		return w.repo.UpdateAttempt(ctx, d.ID, attempt, nil, domain.DeadLetterStatusOpen)
+		return w.repo.UpdateAttempt(retryCtx, d.ID, attempt, nil, domain.DeadLetterStatusOpen)
 	}
 	next := retry.NextRetryAt(w.base, attempt-1, w.errMax*int(time.Second), time.Now())
-	return w.repo.UpdateAttempt(ctx, d.ID, attempt, &next, domain.DeadLetterStatusRetrying)
+	return w.repo.UpdateAttempt(retryCtx, d.ID, attempt, &next, domain.DeadLetterStatusRetrying)
 }
 
 // Close marks the worker as closed (further ticks become no-ops).

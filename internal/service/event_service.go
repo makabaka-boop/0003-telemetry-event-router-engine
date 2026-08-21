@@ -151,9 +151,12 @@ func (s *EventService) executeAction(ctx context.Context, ev domain.Event, rule 
 	if exec == nil {
 		return fmt.Errorf("unknown action type %q", def.Type)
 	}
+	execution := action.BeginExecution(ctx, def)
+	defer execution.Cancel()
+	executionCtx := execution.Context()
 
-	fn := func() error { return exec.Execute(ctx, def, payload) }
-	err := s.runner.Do(ctx, def, fn)
+	fn := func() error { return execution.Execute(exec, def, payload) }
+	err := s.runner.Do(executionCtx, def, fn)
 	attempts := attemptCount(err, def)
 
 	duration := time.Since(start).Milliseconds()
@@ -175,11 +178,11 @@ func (s *EventService) executeAction(ctx context.Context, ev domain.Event, rule 
 		DurationMs:   duration,
 		CreatedAt:    time.Now().UTC(),
 	}
-	if err := s.traces.Create(ctx, trace); err != nil {
+	if err := s.traces.Create(executionCtx, trace); err != nil {
 		return err
 	}
 	if err != nil {
-		return s.scheduleDeadLetter(ctx, trace, ev, rule, def, payload, err)
+		return s.scheduleDeadLetter(execution, trace, ev, rule, def, payload, err)
 	}
 	return nil
 }
@@ -191,7 +194,8 @@ func attemptCount(err error, def domain.ActionDef) int {
 	return def.RetryMax + 1
 }
 
-func (s *EventService) scheduleDeadLetter(ctx context.Context, trace *domain.Trace, ev domain.Event, rule domain.Rule, def domain.ActionDef, payload []byte, cause error) error {
+func (s *EventService) scheduleDeadLetter(execution *action.Execution, trace *domain.Trace, ev domain.Event, rule domain.Rule, def domain.ActionDef, payload []byte, cause error) error {
+	ctx := execution.Context()
 	fp := domain.FailurePayload{Type: def.Type, Target: def.Target, Event: payload, EventID: ev.EventID}
 	raw, err := json.Marshal(fp)
 	if err != nil {
