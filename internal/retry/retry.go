@@ -29,6 +29,12 @@ type AttemptFunc func(context.Context) error
 // Do runs fn up to 1+def.RetryMax times, sleeping according to an exponential
 // backoff scheme seeded by def.RetryBackoffMs between attempts. It returns a
 // final error describing exhaustion on permanent failure.
+//
+// def.AttemptTimeout() bounds a single attempt, not the whole retry run: each
+// attempt receives a fresh deadline so that an attempt which exhausts its own
+// budget (e.g. a slow first response) does not starve the next retry. The
+// caller-supplied ctx still governs the overall operation and is honoured
+// during backoff waits, so cancelling it abandons any pending attempt.
 func (r *Runner) Do(ctx context.Context, def domain.ActionDef, fn AttemptFunc) error {
 	max := def.RetryMax
 	if max < 0 {
@@ -36,16 +42,17 @@ func (r *Runner) Do(ctx context.Context, def domain.ActionDef, fn AttemptFunc) e
 	}
 
 	base := time.Duration(def.RetryBackoffMs) * time.Millisecond
-	attemptCtx, cancel := context.WithTimeout(ctx, def.AttemptTimeout())
-	defer cancel()
+	timeout := def.AttemptTimeout()
 
 	var lastErr error
 	for attempt := 0; attempt <= max; attempt++ {
-		if err := fn(attemptCtx); err == nil {
+		attemptCtx, cancel := context.WithTimeout(ctx, timeout)
+		err := fn(attemptCtx)
+		cancel()
+		if err == nil {
 			return nil
-		} else {
-			lastErr = err
 		}
+		lastErr = err
 
 		if attempt == max {
 			break
