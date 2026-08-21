@@ -39,16 +39,22 @@ func (r *Runner) Do(ctx context.Context, def domain.ActionDef, fn AttemptFunc) e
 		max = 0
 	}
 	base := time.Duration(def.RetryBackoffMs) * time.Millisecond
-	attemptCtx, cancelAttempt := newAttemptContext(ctx, def.TimeoutMs)
-	defer cancelAttempt()
 
+	// Each attempt gets a fresh attempt context so that a deadline hit on one
+	// attempt does not poison the next: reusing a single timed context would
+	// leave every subsequent attempt running against an already-cancelled
+	// context, making recoverable forwards fail before they can even issue a
+	// request.
 	var lastErr error
 	for attempt := 0; attempt <= max; attempt++ {
-		if err := fn(attemptCtx); err == nil {
+		attemptCtx, cancelAttempt := newAttemptContext(ctx, def.TimeoutMs)
+		err := fn(attemptCtx)
+		cancelAttempt()
+		if err == nil {
 			return nil
-		} else {
-			lastErr = err
 		}
+		lastErr = err
+
 		if attempt >= max {
 			continue
 		}
