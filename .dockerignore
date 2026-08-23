@@ -1,0 +1,9 @@
+data/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+.git/
+node_modules/
+dist/
+vendor/
