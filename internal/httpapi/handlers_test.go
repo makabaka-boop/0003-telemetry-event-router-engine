@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -72,6 +74,128 @@ func doReq(t *testing.T, h http.Handler, method, path, body string) *httptest.Re
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	return rec
+}
+
+type delayedFirstTransport struct {
+	requests   int32
+	firstDelay time.Duration
+}
+
+func (t *delayedFirstTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if err := req.Context().Err(); err != nil {
+		return nil, err
+	}
+	attempt := atomic.AddInt32(&t.requests, 1)
+	if attempt == 1 {
+		timer := time.NewTimer(t.firstDelay)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+		case <-req.Context().Done():
+			return nil, req.Context().Err()
+		}
+	}
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Status:     "200 OK",
+		Header:     make(http.Header),
+		Body:       http.NoBody,
+		Request:    req,
+	}, nil
+}
+
+func newForwardRetryHandler(t *testing.T, transport http.RoundTripper) (http.Handler, *service.QueryService) {
+	t.Helper()
+	db, err := sqlite.New(t.TempDir() + "/test.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	eventStore, ruleStore, traceStore, deadStore, archiveStore, _, auditStore := db.Stores()
+
+	forwarder := action.NewForwarder(nil, nil)
+	forwarder.Client = &http.Client{Transport: transport}
+	archiver := action.NewArchiveWriter(archiveStore)
+	alerter := action.NewAlerter(action.AlertPolicy{DeadBand: time.Hour, RepeatWindow: time.Hour})
+	registry := action.NewRegistry(forwarder, archiver, alerter)
+	audit := service.NewAuditService(auditStore)
+	events := service.NewEventService(eventStore, ruleStore, traceStore, deadStore, registry, nil, audit)
+	rules := service.NewRuleService(ruleStore, audit)
+	query := service.NewQueryService(eventStore, traceStore, deadStore, archiveStore, auditStore)
+	deadLetters := service.NewDeadLetterService(deadStore, registry, audit)
+	handler := NewHandler(events, rules, query, deadLetters, service.NewAlertService(), "test").Router()
+	return handler, query
+}
+
+func TestForwardRetryUsesFreshTimeoutPerAttempt(t *testing.T) {
+	const eventID = "forward-timeout-retry"
+	target := &delayedFirstTransport{firstDelay: 50 * time.Millisecond}
+	handler, query := newForwardRetryHandler(t, target)
+
+	rec := doReq(t, handler, http.MethodPost, "/api/v1/rules",
+		`{"name":"forward-timeout-retry","priority":1,"routing_mode":"short_circuit","match":{"device_type":"motor"},"actions":[{"type":"forward","target":"http://telemetry-target.test/events","enabled":true,"timeout_ms":30,"retry_max":1,"retry_backoff_ms":0}]}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create rule: expected 201, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var rule domain.Rule
+	if err := json.Unmarshal(rec.Body.Bytes(), &rule); err != nil {
+		t.Fatalf("decode created rule: %v", err)
+	}
+	rec = doReq(t, handler, http.MethodPost, "/api/v1/rules/"+strconv.FormatInt(rule.ID, 10)+"/publish", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("publish rule: expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	rec = doReq(t, handler, http.MethodPost, "/api/v1/events",
+		`{"event_id":"forward-timeout-retry","source_gateway_id":"gateway-1","device_id":"motor-1","device_type":"motor","metric":"temperature","value":72,"unit":"C","labels":{}}`)
+	if rec.Code != http.StatusAccepted {
+		t.Errorf("POST /api/v1/events: expected 202, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var accepted struct {
+		Status string `json:"status"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &accepted); err != nil {
+		t.Errorf("decode POST /api/v1/events response: %v", err)
+	} else if accepted.Status != domain.EventStatusRouted {
+		t.Errorf("POST /api/v1/events status: expected %q after retry, got %q", domain.EventStatusRouted, accepted.Status)
+	}
+
+	rec = doReq(t, handler, http.MethodGet, "/api/v1/events?device_id=motor-1", "")
+	if rec.Code != http.StatusOK {
+		t.Errorf("GET /api/v1/events: expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var persisted []domain.Event
+	if err := json.Unmarshal(rec.Body.Bytes(), &persisted); err != nil {
+		t.Errorf("decode GET /api/v1/events response: %v", err)
+	} else if len(persisted) != 1 {
+		t.Errorf("GET /api/v1/events: expected one event, got %d", len(persisted))
+	} else if persisted[0].EventID != eventID || persisted[0].Status != domain.EventStatusRouted {
+		t.Errorf("GET /api/v1/events: expected event %q with status %q, got event %q with status %q", eventID, domain.EventStatusRouted, persisted[0].EventID, persisted[0].Status)
+	}
+
+	if got := atomic.LoadInt32(&target.requests); got != 2 {
+		t.Errorf("forward target requests: expected 2, got %d", got)
+	}
+
+	traces, err := query.ListTraces(context.Background(), domain.TraceFilter{EventID: eventID})
+	if err != nil {
+		t.Errorf("list traces: %v", err)
+	} else if len(traces) != 1 {
+		t.Errorf("traces: expected one successful trace, got %d", len(traces))
+	} else if traces[0].ActionStatus != domain.ActionStatusSuccess {
+		t.Errorf("trace status: expected %q, got %q (%s)", domain.ActionStatusSuccess, traces[0].ActionStatus, traces[0].ErrorMessage)
+	}
+
+	dead, err := query.ListDeadLetters(context.Background(), domain.DeadLetterFilter{})
+	if err != nil {
+		t.Errorf("list dead letters: %v", err)
+	} else {
+		for _, letter := range dead {
+			if letter.EventID == eventID {
+				t.Errorf("dead letters: expected none for event %q, found dead letter %d", eventID, letter.ID)
+			}
+		}
+	}
 }
 
 func TestHealthz(t *testing.T) {

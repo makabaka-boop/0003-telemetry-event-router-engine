@@ -31,10 +31,11 @@ func (r *Runner) Do(ctx context.Context, def domain.ActionDef, fn func() error) 
 }
 
 // DoWithContext runs an action with the timeout configured on its definition.
+// The timeout bounds each individual attempt, not the whole retry sequence,
+// so a retry starts with a fresh deadline even after the previous attempt
+// timed out.
 func (r *Runner) DoWithContext(ctx context.Context, def domain.ActionDef, fn func(context.Context) error) error {
-	actionCtx, cancel := actionContext(ctx, def)
-	defer cancel()
-	return r.do(actionCtx, def, fn)
+	return r.do(ctx, def, fn)
 }
 
 func actionContext(ctx context.Context, def domain.ActionDef) (context.Context, context.CancelFunc) {
@@ -49,11 +50,15 @@ func (r *Runner) do(ctx context.Context, def domain.ActionDef, fn func(context.C
 	base := retryBase(def)
 	var lastErr error
 	for attempt := 0; attempt <= max; attempt++ {
-		if err := fn(ctx); err == nil {
+		// Each attempt gets its own timeout context derived from the parent so
+		// that a timed-out attempt does not poison the retries that follow.
+		attemptCtx, cancel := actionContext(ctx, def)
+		err := fn(attemptCtx)
+		cancel()
+		if err == nil {
 			return nil
-		} else {
-			lastErr = err
 		}
+		lastErr = err
 		if attempt < max {
 			delay := Backoff(base, attempt, capFrom(base))
 			if err := wait(ctx, delay); err != nil {
