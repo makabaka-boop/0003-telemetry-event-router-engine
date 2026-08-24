@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -119,6 +122,157 @@ func TestEventAcceptAndConflict(t *testing.T) {
 	rec = doReq(t, h, http.MethodPost, "/api/v1/events", body)
 	if rec.Code != http.StatusConflict {
 		t.Fatalf("expected 409 on replay, got %d", rec.Code)
+	}
+}
+
+type recordingSuccessTransport struct {
+	mu       sync.Mutex
+	payloads [][]byte
+}
+
+func (t *recordingSuccessTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if err := req.Context().Err(); err != nil {
+		return nil, err
+	}
+	payload, err := io.ReadAll(req.Body)
+	if err != nil {
+		return nil, err
+	}
+	t.mu.Lock()
+	t.payloads = append(t.payloads, payload)
+	t.mu.Unlock()
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Status:     "200 OK",
+		Header:     make(http.Header),
+		Body:       io.NopCloser(strings.NewReader(`{"status":"ok"}`)),
+		Request:    req,
+	}, nil
+}
+
+func (t *recordingSuccessTransport) receivedPayloads() [][]byte {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	payloads := make([][]byte, len(t.payloads))
+	for i := range t.payloads {
+		payloads[i] = append([]byte(nil), t.payloads[i]...)
+	}
+	return payloads
+}
+
+func newDeadlineForwardHandler(t *testing.T, transport http.RoundTripper) (http.Handler, *service.RuleService, *service.QueryService) {
+	t.Helper()
+	db, err := sqlite.New(t.TempDir() + "/test.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	eventStore, ruleStore, traceStore, deadStore, archiveStore, _, auditStore := db.Stores()
+
+	forwarder := action.NewForwarder(nil, nil)
+	forwarder.Client = &http.Client{Transport: transport}
+	reg := action.NewRegistry(forwarder, action.NewArchiveWriter(archiveStore), nil)
+	audit := service.NewAuditService(auditStore)
+	events := service.NewEventService(eventStore, ruleStore, traceStore, deadStore, reg, nil, audit)
+	rules := service.NewRuleService(ruleStore, audit)
+	query := service.NewQueryService(eventStore, traceStore, deadStore, archiveStore, auditStore)
+	deadLetters := service.NewDeadLetterService(deadStore, reg, audit)
+	handler := NewHandler(events, rules, query, deadLetters, service.NewAlertService(), "test").Router()
+	return handler, rules, query
+}
+
+func TestPostEventsHonorsLiveRequestDeadlineDuringForwarding(t *testing.T) {
+	target := &recordingSuccessTransport{}
+	h, rules, query := newDeadlineForwardHandler(t, target)
+	setupCtx := context.Background()
+
+	rule, err := rules.Create(setupCtx, service.RuleInput{
+		Name:        "deadline-forward",
+		Priority:    1,
+		Enabled:     true,
+		RoutingMode: "short_circuit",
+		Match:       json.RawMessage(`{"device_type":"motor","metric":"temperature"}`),
+		Actions:     json.RawMessage(`[{"type":"forward","target":"http://forward-target.test/events","enabled":true,"retry_max":0}]`),
+	}, service.ChangeInput{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rules.Publish(setupCtx, rule.ID, service.ChangeInput{}); err != nil {
+		t.Fatal(err)
+	}
+
+	const eventID = "deadline-event-1"
+	body := `{"event_id":"` + eventID + `","source_gateway_id":"gw-1","device_id":"deadline-device","device_type":"motor","metric":"temperature","value":72.5,"unit":"C","labels":{}}`
+	requestCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/events", bytes.NewReader([]byte(body))).WithContext(requestCtx)
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusAccepted {
+		t.Errorf("POST /api/v1/events: expected 202, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var response map[string]string
+	if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
+		t.Errorf("decode POST response: %v", err)
+	} else {
+		if response["event_id"] != eventID {
+			t.Errorf("POST response event_id: expected %q, got %q", eventID, response["event_id"])
+		}
+		if response["status"] != domain.EventStatusRouted {
+			t.Errorf("POST response status: expected %q, got %q", domain.EventStatusRouted, response["status"])
+		}
+	}
+	if err := requestCtx.Err(); err != nil {
+		t.Errorf("client deadline was exhausted before routing completed: %v", err)
+	}
+
+	events, err := query.ListEvents(context.Background(), domain.EventFilter{DeviceID: "deadline-device"})
+	if err != nil {
+		t.Errorf("query saved event: %v", err)
+	} else if len(events) != 1 {
+		t.Errorf("saved events: expected 1, got %d", len(events))
+	} else {
+		if events[0].EventID != eventID {
+			t.Errorf("saved event_id: expected %q, got %q", eventID, events[0].EventID)
+		}
+		if events[0].Status != domain.EventStatusRouted {
+			t.Errorf("saved event status: expected %q, got %q", domain.EventStatusRouted, events[0].Status)
+		}
+	}
+
+	payloads := target.receivedPayloads()
+	if len(payloads) != 1 {
+		t.Errorf("forward target receipts: expected exactly 1, got %d", len(payloads))
+	} else {
+		var forwarded domain.Event
+		if err := json.Unmarshal(payloads[0], &forwarded); err != nil {
+			t.Errorf("decode forwarded event: %v", err)
+		} else if forwarded.EventID != eventID {
+			t.Errorf("forwarded event_id: expected %q, got %q", eventID, forwarded.EventID)
+		}
+	}
+
+	traces, err := query.ListTraces(context.Background(), domain.TraceFilter{EventID: eventID})
+	if err != nil {
+		t.Errorf("query action traces: %v", err)
+	} else if len(traces) != 1 {
+		t.Errorf("action traces: expected 1, got %d", len(traces))
+	} else {
+		if traces[0].ActionStatus != domain.ActionStatusSuccess {
+			t.Errorf("action trace status: expected %q, got %q (error=%q)", domain.ActionStatusSuccess, traces[0].ActionStatus, traces[0].ErrorMessage)
+		}
+		if traces[0].ErrorMessage != "" {
+			t.Errorf("successful action trace error: expected empty, got %q", traces[0].ErrorMessage)
+		}
+	}
+
+	deadLetters, err := query.ListDeadLetters(context.Background(), domain.DeadLetterFilter{})
+	if err != nil {
+		t.Errorf("query dead letters: %v", err)
+	} else if len(deadLetters) != 0 {
+		t.Errorf("dead letters for successful delivery: expected 0, got %d (event_id=%q, reason=%q)", len(deadLetters), deadLetters[0].EventID, deadLetters[0].FailureReason)
 	}
 }
 

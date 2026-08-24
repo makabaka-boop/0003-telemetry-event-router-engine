@@ -21,18 +21,19 @@ type forwardContextState struct {
 // PrepareForwardContext creates the context carrier used by the event routing
 // pipeline. The carrier retains the inbound context for repository work and a
 // delivery context for outbound HTTP actions.
+//
+// The delivery context is the inbound request context itself, so an outbound
+// forward inherits the caller's deadline and is cancelled only when the
+// inbound request completes. Previously a derived deadline context was created
+// here and cancelled with defer, which cancelled the delivery context the
+// moment PrepareForwardContext returned; the forwarder then received an
+// already-cancelled context and the forward failed with "context canceled"
+// even though the request budget was still unused.
 func PrepareForwardContext(ctx context.Context) context.Context {
 	requestCtx := normalizeContext(ctx)
-	deliveryCtx := requestCtx
-	if deadline, ok := requestCtx.Deadline(); ok && deadline.After(time.Now()) {
-		var cancel context.CancelFunc
-		deliveryCtx, cancel = context.WithDeadline(requestCtx, deadline)
-		defer cancel()
-	}
-
 	state := forwardContextState{
 		request:  requestCtx,
-		delivery: deliveryCtx,
+		delivery: requestCtx,
 	}
 	return context.WithValue(requestCtx, forwardContextKey{}, state)
 }
