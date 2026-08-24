@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>遥测事件路由规则引擎</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header>
+    <h1>工业遥测事件路由规则引擎</h1>
+    <span id="health-badge" class="badge">连接中…</span>
+  </header>
+  <nav>
+    <button data-tab="events" class="active">事件</button>
+    <button data-tab="rules">规则</button>
+    <button data-tab="traces">执行轨迹</button>
+    <button data-tab="deadletters">死信</button>
+    <button data-tab="alerts">告警中心</button>
+    <button data-tab="archives">归档</button>
+    <button data-tab="audit">审计</button>
+  </nav>
+  <main>
+    <section id="tab-events" class="tab active">
+      <div class="panel">
+        <h2>上报事件</h2>
+        <form id="event-form">
+          <input name="event_id" placeholder="event_id" required>
+          <input name="source_gateway_id" placeholder="source_gateway_id" required>
+          <input name="device_id" placeholder="device_id" required>
+          <input name="device_type" placeholder="device_type" required>
+          <input name="metric" placeholder="metric" required>
+          <input name="value" placeholder="value" type="number" step="any" required>
+          <input name="unit" placeholder="unit">
+          <input name="labels" placeholder='labels {"site":"a"}' value='{}'>
+          <button type="submit">上报</button>
+        </form>
+        <div id="event-result" class="result"></div>
+      </div>
+      <div class="panel">
+        <h2>事件列表</h2>
+        <input id="event-filter-device" placeholder="device_id 过滤">
+        <button id="event-refresh">刷新</button>
+        <table id="event-table">
+          <thead><tr><th>ID</th><th>event_id</th><th>设备</th><th>指标</th><th>值</th><th>状态</th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </section>
+    <section id="tab-rules" class="tab">
+      <div class="panel">
+        <h2>创建规则</h2>
+        <form id="rule-form">
+          <input name="name" placeholder="规则名称" required>
+          <input name="priority" placeholder="优先级" type="number" required>
+          <select name="routing_mode">
+            <option value="short_circuit">short_circuit</option>
+            <option value="continue">continue</option>
+          </select>
+          <textarea name="match" placeholder='match: {"device_type":"motor","metric":"temp","min_value":80}' required>{"device_type":"motor"}</textarea>
+          <textarea name="actions" placeholder='actions: [{"type":"archive","target":"db","enabled":true}]' required>[{"type":"archive","target":"db","enabled":true}]</textarea>
+          <button type="submit">创建</button>
+        </form>
+        <div id="rule-result" class="result"></div>
+      </div>
+      <div class="panel">
+        <h2>规则列表</h2>
+        <button id="rule-refresh">刷新</button>
+        <table id="rule-table">
+          <thead><tr><th>ID</th><th>名称</th><th>优先级</th><th>模式</th><th>版本</th><th>状态</th><th>操作</th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+      <div class="panel">
+        <h2>规则历史</h2>
+        <input id="history-rule-id" placeholder="rule_id">
+        <button id="history-load">查询历史</button>
+        <table id="history-table">
+          <thead><tr><th>版本</th><th>变更原因</th><th>时间</th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </section>
+    <section id="tab-traces" class="tab">
+      <div class="panel">
+        <h2>执行轨迹</h2>
+        <input id="trace-filter-event" placeholder="event_id 过滤">
+        <button id="trace-refresh">刷新</button>
+        <table id="trace-table">
+          <thead><tr><th>ID</th><th>event_id</th><th>rule_id</th><th>动作</th><th>状态</th><th>尝试</th><th>耗时(ms)</th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </section>
+    <section id="tab-deadletters" class="tab">
+      <div class="panel">
+        <h2>死信列表</h2>
+        <button id="dl-refresh">刷新</button>
+        <table id="dl-table">
+          <thead><tr><th>ID</th><th>event_id</th><th>rule_id</th><th>动作</th><th>状态</th><th>原因</th><th>操作</th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </section>
+    <section id="tab-alerts" class="tab">
+      <div class="panel">
+        <h2>告警中心</h2>
+        <button id="alert-refresh">刷新</button>
+        <table id="alert-table">
+          <thead><tr><th>ID</th><th>event_id</th><th>设备</th><th>指标</th><th>值</th><th>目标</th><th>时间</th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </section>
+    <section id="tab-archives" class="tab">
+      <div class="panel">
+        <h2>归档记录</h2>
+        <input id="archive-filter-event" placeholder="event_id 过滤">
+        <button id="archive-refresh">刷新</button>
+        <table id="archive-table">
+          <thead><tr><th>ID</th><th>event_id</th><th>目标</th><th>时间</th><th>负载</th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </section>
+    <section id="tab-audit" class="tab">
+      <div class="panel">
+        <h2>审计日志</h2>
+        <input id="audit-filter-type" placeholder="entity_type 过滤">
+        <button id="audit-refresh">刷新</button>
+        <table id="audit-table">
+          <thead><tr><th>ID</th><th>事件类型</th><th>实体</th><th>实体ID</th><th>操作者</th><th>时间</th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+  <script src="app.js"></script>
+</body>
+</html>
